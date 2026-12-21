@@ -18,9 +18,183 @@ from matplotlib.colors import is_color_like
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from parsing import read_gz_file, parse_text_list, parse_memory_str
+from samtools import has_bam_index
 from subprocess_runners import check_r_packages, r_package_version
 from saige import SAIGE, SAIGE_SUBMODULE_DIR, parse_pc_set, find_gwas_manifest
 from annotarium_importers import import_annotarium_gff3, import_annotarium_domains
+
+# kasp mode
+def validate_k(args):
+    '''
+    Validation for arguments common to all "kasp" mode commands.
+    '''
+    pass # no arguments shared across all kasp submodes yet
+
+def validate_k_check(args):
+    '''
+    Validation for arguments used in "kasp check" mode.
+    '''
+    # Validate input files
+    args.markersFile = os.path.abspath(args.markersFile)
+    if not os.path.isfile(args.markersFile):
+        raise FileNotFoundError(f"Markers file (-i {args.markersFile}) does not exist!")
+
+    args.fastaFile = os.path.abspath(args.fastaFile)
+    if not os.path.isfile(args.fastaFile):
+        raise FileNotFoundError(f"Genome FASTA file (-f {args.fastaFile}) does not exist!")
+
+    if args.vcfFile is not None:
+        args.vcfFile = os.path.abspath(args.vcfFile)
+        if not os.path.isfile(args.vcfFile):
+            raise FileNotFoundError(f"VCF file (--vcf {args.vcfFile}) does not exist!")
+
+    # Validate output file location
+    args.outputFileName = os.path.abspath(args.outputFileName)
+    if os.path.exists(args.outputFileName):
+        raise FileExistsError(f"Output file (-o {args.outputFileName}) already exists!")
+    if not os.path.isdir(os.path.dirname(args.outputFileName)):
+        raise FileNotFoundError(f"Output directory for -o {args.outputFileName} does not exist!")
+
+    # Validate numeric arguments
+    if args.minMAPQ < 0:
+        raise ValueError("--minMAPQ must be an integer >= 0.")
+    if args.maxNM < 0:
+        raise ValueError("--maxNM must be an integer >= 0.")
+    if args.window < 0:
+        raise ValueError("--window must be an integer >= 0.")
+    if args.threads < 1:
+        raise ValueError("--threads must be a positive integer greater than 0.")
+
+    # Validate minimap2 executable
+    if args.minimap2 is None:
+        args.minimap2 = shutil.which("minimap2")
+        if args.minimap2 is None:
+            raise FileNotFoundError("minimap2 is not discoverable in your system PATH and --minimap2 was not specified")
+    else:
+        args.minimap2 = os.path.abspath(args.minimap2)
+        if not os.path.isfile(args.minimap2):
+            raise FileNotFoundError(f"minimap2 executable (--minimap2 {args.minimap2}) does not exist!")
+
+def validate_k_design_common(args):
+    '''
+    Validation for arguments shared by "kasp design" and "kasp autodesign"
+    mode commands.
+    '''
+    # Validate input files
+    args.vcfFile = os.path.abspath(args.vcfFile)
+    if not os.path.isfile(args.vcfFile):
+        raise FileNotFoundError(f"VCF file (-i {args.vcfFile}) does not exist!")
+
+    args.fastaFile = os.path.abspath(args.fastaFile)
+    if not os.path.isfile(args.fastaFile):
+        raise FileNotFoundError(f"Genome FASTA file (-f {args.fastaFile}) does not exist!")
+
+    if args.groupsFile is not None:
+        args.groupsFile = os.path.abspath(args.groupsFile)
+        if not os.path.isfile(args.groupsFile):
+            raise FileNotFoundError(f"Groups file (--groups {args.groupsFile}) does not exist!")
+
+    bamFiles = []
+    for bam in args.bamFiles:
+        bam = os.path.abspath(bam)
+        if not os.path.isfile(bam):
+            raise FileNotFoundError(f"BAM file (--bam {bam}) does not exist!")
+        if not has_bam_index(bam):
+            raise FileNotFoundError(f"BAM index (.bai/.csi/.crai) not found for '{bam}'; index it with 'samtools index'")
+        bamFiles.append(bam)
+    args.bamFiles = bamFiles
+
+    extraGenomes = []
+    for fa in args.extraGenomes:
+        fa = os.path.abspath(fa)
+        if not os.path.isfile(fa):
+            raise FileNotFoundError(f"Extra genome FASTA (--extraGenomes {fa}) does not exist!")
+        extraGenomes.append(fa)
+    args.extraGenomes = extraGenomes
+
+    # Validate output file location
+    args.outputFileName = os.path.abspath(args.outputFileName)
+    if os.path.exists(args.outputFileName):
+        raise FileExistsError(f"Output file (-o {args.outputFileName}) already exists!")
+    if not os.path.isdir(os.path.dirname(args.outputFileName)):
+        raise FileNotFoundError(f"Output directory for -o {args.outputFileName} does not exist!")
+
+    # Validate numeric arguments
+    if args.numMarkers < 1:
+        raise ValueError("--numMarkers must be a positive integer greater than 0.")
+    if not 0 < args.minSuitability <= 1:
+        raise ValueError("--minSuitability must be a number greater than 0 and at most 1.")
+    if args.minSpacing < 0:
+        raise ValueError("--minSpacing must be an integer >= 0.")
+    if args.minFlank < 15:
+        raise ValueError("--minFlank must be an integer >= 15.")
+    if args.maxFlank < args.minFlank:
+        raise ValueError("--maxFlank must be >= --minFlank.")
+    if not 0 <= args.clearFlank <= args.minFlank:
+        raise ValueError("--clearFlank must be between 0 and --minFlank.")
+    if args.maxFlankSNPs < 0:
+        raise ValueError("--maxFlankSNPs must be an integer >= 0.")
+    if args.minIndelLen < 1:
+        raise ValueError("--minIndelLen must be a positive integer greater than 0.")
+    if args.maxIndelLen < args.minIndelLen:
+        raise ValueError("--maxIndelLen must be >= --minIndelLen.")
+    if not (0 <= args.minGC < args.maxGC <= 100):
+        raise ValueError("--minGC and --maxGC must satisfy 0 <= minGC < maxGC <= 100.")
+    if args.maxHomopolymer < 2:
+        raise ValueError("--maxHomopolymer must be an integer >= 2.")
+    if args.minDepth < 1:
+        raise ValueError("--minDepth must be a positive integer greater than 0.")
+    if args.maxDepthMult < 0:
+        raise ValueError("--maxDepthMult must be >= 0 (0 disables upper depth filtering).")
+    if args.minBamMAPQ < 0:
+        raise ValueError("--minBamMAPQ must be >= 0.")
+    if not 0 <= args.maxClipFrac <= 1:
+        raise ValueError("--maxClipFrac must be between 0 and 1.")
+    if not 0 < args.maxAltFrac <= 1:
+        raise ValueError("--maxAltFrac must be greater than 0 and at most 1.")
+    if args.minMAPQ < 0:
+        raise ValueError("--minMAPQ must be an integer >= 0.")
+    if args.threads < 1:
+        raise ValueError("--threads must be a positive integer greater than 0.")
+
+    # Validate minimap2 executable
+    if args.minimap2 is None:
+        args.minimap2 = shutil.which("minimap2")
+        if args.minimap2 is None:
+            raise FileNotFoundError("minimap2 is not discoverable in your system PATH and --minimap2 was not specified")
+    else:
+        args.minimap2 = os.path.abspath(args.minimap2)
+        if not os.path.isfile(args.minimap2):
+            raise FileNotFoundError(f"minimap2 executable (--minimap2 {args.minimap2}) does not exist!")
+
+    # Validate samtools executable if BAMs were provided
+    if args.bamFiles:
+        if args.samtools is None:
+            args.samtools = shutil.which("samtools")
+            if args.samtools is None:
+                raise FileNotFoundError("samtools is not discoverable in your system PATH and --samtools was not specified")
+        else:
+            args.samtools = os.path.abspath(args.samtools)
+            if not os.path.isfile(args.samtools):
+                raise FileNotFoundError(f"samtools executable (--samtools {args.samtools}) does not exist!")
+
+def validate_k_design(args):
+    '''
+    Validation for arguments used in "kasp design" mode.
+    '''
+    validate_k_design_common(args)
+    if args.maxDist < 0:
+        raise ValueError("--maxDist must be an integer >= 0.")
+
+def validate_k_autodesign(args):
+    '''
+    Validation for arguments used in "kasp autodesign" mode.
+    '''
+    validate_k_design_common(args)
+    if args.minChromLen < 0:
+        raise ValueError("--minChromLen must be an integer >= 0.")
+    if args.shortlist < 1:
+        raise ValueError("--shortlist must be a positive integer greater than 0.")
 
 # msa mode
 class MissingArgumentError(Exception):

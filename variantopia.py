@@ -20,7 +20,8 @@
 import os, argparse, sys
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-from modules.validation import validate_m, \
+from modules.validation import validate_k, validate_k_check, validate_k_design, validate_k_autodesign, \
+    validate_m, \
     validate_m_plot, validate_m_plot_stats, validate_m_plot_alignment, \
     validate_m_report, validate_m_report_pv, validate_m_report_ps, \
     validate_pan, validate_pan_paint, validate_pan_plot, validate_pan_plot_inherit, validate_pan_plot_het, \
@@ -30,6 +31,7 @@ from modules.validation import validate_m, \
     validate_v, validate_v_panel, validate_v_plot, validate_v_relabel, validate_v_stats, validate_v_filter, \
     validate_v_to, validate_v_to_cf, validate_v_to_geno, validate_v_to_msa, validate_v_to_plink, validate_v_to_pos, validate_v_to_table, \
     validate_v_cn, validate_v_cn_plot
+from modules.kasp import kasp_check, kasp_design, kasp_autodesign
 from modules.msa import msa_to_variant_report, msa_to_sequence_report
 from modules.msaplot import msa_plot_stats, msa_plot_alignment
 from modules.pangenome import pan_paint, pan_plot_inherit, pan_plot_het
@@ -70,6 +72,331 @@ def main():
                                     add_help=False,
                                     help="Handle BayeScan data")
     bparser.set_defaults(func=bmain)
+    
+    # KASP subparser
+    kparser = subparsers.add_parser("kasp",
+                                    parents=[p],
+                                    add_help=False,
+                                    help="KASP marker analysis")
+    kparser.set_defaults(func=kmain)
+    
+    subKaspParsers = kparser.add_subparsers(dest="kaspMode",
+                                            required=True)
+    
+    # KASP > check mode
+    kcheckparser = subKaspParsers.add_parser("check",
+                                             parents=[p],
+                                             add_help=False,
+                                             help="Map KASP markers to a genome and assess diagnosticity in a VCF")
+    kcheckparser.set_defaults(func=kmain)
+    
+    kcheckparser.add_argument("-i", dest="markersFile",
+                              required=True,
+                              help="""Location of tab-separated KASP markers file (header optional);
+                              column 1 is the KASP sequence (e.g. '...[A/T]...', '...[W]...',
+                              '...A/T...', or an indel '...[ACGTT/-]...'), and optional columns
+                              2 and 3 give a known scaffold and position""")
+    kcheckparser.add_argument("-f", dest="fastaFile",
+                              required=True,
+                              help="Location of reference genome FASTA file")
+    kcheckparser.add_argument("-o", dest="outputFileName",
+                              required=True,
+                              help="Location to write output TSV file")
+    kcheckparser.add_argument("--vcf", dest="vcfFile",
+                              required=False,
+                              help="""Optionally, specify an indexed VCF/BCF file to add per-sample
+                              predicted allele calls, flanking variants, and diagnostic verdicts""",
+                              default=None)
+    kcheckparser.add_argument("--vcfPrefix", dest="vcfPrefix",
+                              required=False,
+                              help="""Optionally, specify a prefix converting genome scaffold names
+                              into VCF CHROM names; default is to auto-detect direct matches or
+                              pangenome '#<chrom>' suffixes (e.g. 'reference#0#')""",
+                              default=None)
+    kcheckparser.add_argument("--minMAPQ", dest="minMAPQ",
+                              required=False,
+                              type=int,
+                              help="""Optionally, specify the minimum MAPQ below which primary hits
+                              are reported as 'multi'; default == 1""",
+                              default=1)
+    kcheckparser.add_argument("--maxNM", dest="maxNM",
+                              required=False,
+                              type=int,
+                              help="""Optionally, specify the maximum number of mismatches plus
+                              indel bases outside the marker allele above which primary hits are
+                              reported as 'poor' (IUPAC codes matching the genome do not count);
+                              default == 10""",
+                              default=10)
+    kcheckparser.add_argument("--window", dest="window",
+                              required=False,
+                              type=int,
+                              help="""Optionally, specify the known-position check tolerance in bp;
+                              default == 10""",
+                              default=10)
+    kcheckparser.add_argument("--allHits", dest="allHits",
+                              required=False,
+                              action="store_true",
+                              help="Optionally, also output secondary and supplementary hits",
+                              default=False)
+    kcheckparser.add_argument("--noExact", dest="noExact",
+                              required=False,
+                              action="store_true",
+                              help="""Optionally, skip the IUPAC-aware exact-search fallback for
+                              markers unmapped by minimap2""",
+                              default=False)
+    kcheckparser.add_argument("--threads", dest="threads",
+                              required=False,
+                              type=int,
+                              help="""Optionally, specify the number of threads to use with
+                              minimap2; default == 1""",
+                              default=1)
+    kcheckparser.add_argument("--minimap2", dest="minimap2",
+                              required=False,
+                              help="""Optionally, specify the location of the minimap2 executable
+                              if it is not discoverable in your system PATH""",
+                              default=None)
+    
+    # Arguments shared by KASP design and autodesign modes
+    kDesignShared = argparse.ArgumentParser(add_help=False)
+    kDesignShared.add_argument("-i", dest="vcfFile",
+                               required=True,
+                               help="Location of indexed VCF/BCF file containing sample genotypes")
+    kDesignShared.add_argument("-f", dest="fastaFile",
+                               required=True,
+                               help="Location of reference genome FASTA file")
+    kDesignShared.add_argument("-o", dest="outputFileName",
+                               required=True,
+                               help="""Location to write output TSV file of designed KASP markers
+                               (first three columns are compatible with 'kasp check')""")
+    kDesignShared.add_argument("--groups", dest="groupsFile",
+                               required=False,
+                               help="""Optionally, specify a two-column TSV file assigning VCF
+                               sample names (left) to group 1, group 2, or 0 to ignore (right);
+                               if omitted, the VCF must contain exactly two samples""",
+                               default=None)
+    kDesignShared.add_argument("--bam", dest="bamFiles",
+                               required=False,
+                               nargs="+",
+                               help="""Optionally, specify one or more indexed BAM files for
+                               short-read samples (matched to VCF samples via @RG SM tags or
+                               filename) to verify read depth, MAPQ, soft-clipping, and pileup
+                               purity across marker flanks""",
+                               default=[])
+    kDesignShared.add_argument("--extraGenomes", dest="extraGenomes",
+                               required=False,
+                               nargs="+",
+                               help="""Optionally, specify one or more additional haploid genome
+                               or haplotype FASTA files (e.g. parental haplotypes) to check
+                               candidate marker uniqueness against alongside -f""",
+                               default=[])
+    kDesignShared.add_argument("--vcfPrefix", dest="vcfPrefix",
+                               required=False,
+                               help="""Optionally, specify a prefix converting genome scaffold names
+                               into VCF/BAM contig names; default is to auto-detect direct matches
+                               or pangenome '#<chrom>' suffixes (e.g. 'reference#0#')""",
+                               default=None)
+    kDesignShared.add_argument("--vtypes", dest="variantTypes",
+                               required=False,
+                               nargs="+",
+                               choices=["snp", "indel"],
+                               help="""Optionally, specify one or more variant types to consider
+                               when designing markers; default is 'snp indel'""",
+                               default=["snp", "indel"])
+    kDesignShared.add_argument("--minSuitability", dest="minSuitability",
+                               required=False,
+                               type=float,
+                               help="""Optionally, specify the minimum suitability ratio
+                               (0 < x <= 1) required for each group individually; default == 1.0""",
+                               default=1.0)
+    kDesignShared.add_argument("--minFlank", dest="minFlank",
+                               required=False,
+                               type=int,
+                               help="""Optionally, specify the minimum flanking sequence length
+                               (bp) required on each side of the variant; default == 50""",
+                               default=50)
+    kDesignShared.add_argument("--maxFlank", dest="maxFlank",
+                               required=False,
+                               type=int,
+                               help="""Optionally, specify the maximum flanking sequence length
+                               (bp) on each side; flanks extend adaptively from --minFlank up to
+                               --maxFlank, stopping before harmful variants or BAM anomalies;
+                               default == 100""",
+                               default=100)
+    kDesignShared.add_argument("--clearFlank", dest="clearFlank",
+                               required=False,
+                               type=int,
+                               help="""Optionally, specify the core distance (bp) immediately
+                               adjacent to the variant that must be free of polymorphic SNPs on at
+                               least one discriminating flank; default == 20""",
+                               default=20)
+    kDesignShared.add_argument("--maxFlankSNPs", dest="maxFlankSNPs",
+                               required=False,
+                               type=int,
+                               help="""Optionally, specify the maximum number of IUPAC-masked
+                               polymorphic SNPs allowed per flank; default == 5""",
+                               default=5)
+    kDesignShared.add_argument("--minIndelLen", dest="minIndelLen",
+                               required=False,
+                               type=int,
+                               help="""Optionally, specify the minimum length difference (bp) for
+                               indel markers; default == 1""",
+                               default=1)
+    kDesignShared.add_argument("--maxIndelLen", dest="maxIndelLen",
+                               required=False,
+                               type=int,
+                               help="""Optionally, specify the maximum length difference (bp) for
+                               indel markers; default == 20""",
+                               default=20)
+    kDesignShared.add_argument("--minGC", dest="minGC",
+                               required=False,
+                               type=float,
+                               help="""Optionally, specify the minimum flank GC percentage;
+                               default == 25.0""",
+                               default=25.0)
+    kDesignShared.add_argument("--maxGC", dest="maxGC",
+                               required=False,
+                               type=float,
+                               help="""Optionally, specify the maximum flank GC percentage;
+                               default == 65.0""",
+                               default=65.0)
+    kDesignShared.add_argument("--maxHomopolymer", dest="maxHomopolymer",
+                               required=False,
+                               type=int,
+                               help="""Optionally, specify the maximum homopolymer run length
+                               allowed in the inner 30 bp of flanks or across the variant junction;
+                               default == 8""",
+                               default=8)
+    kDesignShared.add_argument("--minDepth", dest="minDepth",
+                               required=False,
+                               type=int,
+                               help="""Optionally, specify the minimum per-base read depth across
+                               marker flanks for BAM-checked samples; default == 5""",
+                               default=5)
+    kDesignShared.add_argument("--maxDepthMult", dest="maxDepthMult",
+                               required=False,
+                               type=float,
+                               help="""Optionally, specify the maximum read depth as a multiple of
+                               each BAM's chromosome mean depth to flag collapsed repeats (set to 0
+                               to disable); default == 2.5""",
+                               default=2.5)
+    kDesignShared.add_argument("--minBamMAPQ", dest="minBamMAPQ",
+                               required=False,
+                               type=float,
+                               help="""Optionally, specify the minimum mean read MAPQ across the
+                               marker window for BAM-checked samples; default == 20.0""",
+                               default=20.0)
+    kDesignShared.add_argument("--maxClipFrac", dest="maxClipFrac",
+                               required=False,
+                               type=float,
+                               help="""Optionally, specify the maximum fraction of reads
+                               soft-clipped (>= 5 bp) within the marker window for BAM-checked
+                               samples; default == 0.2""",
+                               default=0.2)
+    kDesignShared.add_argument("--maxAltFrac", dest="maxAltFrac",
+                               required=False,
+                               type=float,
+                               help="""Optionally, specify the maximum fraction of reads supporting
+                               an uncalled base or indel at unmasked positions in BAM-checked
+                               samples; default == 0.1""",
+                               default=0.1)
+    kDesignShared.add_argument("--minMAPQ", dest="minMAPQ",
+                               required=False,
+                               type=int,
+                               help="""Optionally, specify the minimum minimap2 MAPQ required for
+                               uniqueness verification against -f and --extraGenomes;
+                               default == 20""",
+                               default=20)
+    kDesignShared.add_argument("--threads", dest="threads",
+                               required=False,
+                               type=int,
+                               help="""Optionally, specify the number of threads to use with
+                               minimap2 and samtools; default == 1""",
+                               default=1)
+    kDesignShared.add_argument("--minimap2", dest="minimap2",
+                               required=False,
+                               help="""Optionally, specify the location of the minimap2 executable
+                               if it is not discoverable in your system PATH""",
+                               default=None)
+    kDesignShared.add_argument("--samtools", dest="samtools",
+                               required=False,
+                               help="""Optionally, specify the location of the samtools executable
+                               if it is not discoverable in your system PATH (only required with
+                               --bam)""",
+                               default=None)
+    
+    # KASP > design mode
+    kdesignparser = subKaspParsers.add_parser("design",
+                                              parents=[p, kDesignShared],
+                                              add_help=False,
+                                              help="Design diagnostic KASP markers near target genomic positions")
+    kdesignparser.set_defaults(func=kmain)
+    
+    kdesignparser.add_argument("-p", dest="positions",
+                               required=True,
+                               nargs="+",
+                               help="""Specify one or more target genomic positions as 'chrom:pos'
+                               strings and/or TSV/BED file(s) with 'chrom<TAB>pos[<TAB>name]'
+                               (or 'chrom<TAB>start<TAB>end[<TAB>name]' for BED files)""")
+    kdesignparser.add_argument("--numMarkers", dest="numMarkers",
+                               required=False,
+                               type=int,
+                               help="""Optionally, specify the maximum number of candidate markers
+                               to design per target position; default == 3""",
+                               default=3)
+    kdesignparser.add_argument("--maxDist", dest="maxDist",
+                               required=False,
+                               type=int,
+                               help="""Optionally, specify the maximum distance (bp) from each
+                               target position within which to search for candidate markers;
+                               default == 50000""",
+                               default=50000)
+    kdesignparser.add_argument("--minSpacing", dest="minSpacing",
+                               required=False,
+                               type=int,
+                               help="""Optionally, specify the minimum spacing (bp) between
+                               designed markers returned for the same target position;
+                               default == 250""",
+                               default=250)
+    
+    # KASP > autodesign mode
+    kautodesignparser = subKaspParsers.add_parser("autodesign",
+                                                  parents=[p, kDesignShared],
+                                                  add_help=False,
+                                                  help="Discover the best diagnostic KASP marker(s) per chromosome across a genome")
+    kautodesignparser.set_defaults(func=kmain)
+    
+    kautodesignparser.add_argument("--chroms", dest="chroms",
+                                   required=False,
+                                   nargs="+",
+                                   help="""Optionally, specify one or more chromosome/scaffold names
+                                   from -f to scan; default is all chromosomes >= --minChromLen""",
+                                   default=None)
+    kautodesignparser.add_argument("--minChromLen", dest="minChromLen",
+                                   required=False,
+                                   type=int,
+                                   help="""Optionally, skip chromosomes/scaffolds shorter than this
+                                   length (bp); set to 0 to scan all sequences; default == 1000000""",
+                                   default=1000000)
+    kautodesignparser.add_argument("--numMarkers", dest="numMarkers",
+                                   required=False,
+                                   type=int,
+                                   help="""Optionally, specify the number of best markers to output
+                                   per chromosome; default == 1""",
+                                   default=1)
+    kautodesignparser.add_argument("--minSpacing", dest="minSpacing",
+                                   required=False,
+                                   type=int,
+                                   help="""Optionally, specify the minimum spacing (bp) between
+                                   designed markers returned on the same chromosome when
+                                   --numMarkers > 1; default == 100000""",
+                                   default=100000)
+    kautodesignparser.add_argument("--shortlist", dest="shortlist",
+                                   required=False,
+                                   type=int,
+                                   help="""Optionally, specify the maximum number of Stage-1
+                                   VCF/FASTA candidates per chromosome passed to BAM and minimap2
+                                   verification; default == 200""",
+                                   default=200)
     
     # MSA subparser
     mparser = subparsers.add_parser("msa",
@@ -1587,6 +1914,10 @@ def main():
         print("## variantopia.py - BayeScan results handling ##")
         raise NotImplementedError("Bayescan mode is not yet implemented")
         validate_b(args)
+    elif args.mode == "kasp":
+        print("## variantopia.py - KASP marker analysis ##")
+        validate_k(args)
+        kmain(args)
     elif args.mode == "msa":
         print("## variantopia.py - MSA file handling ##")
         validate_m(args)
@@ -1649,6 +1980,23 @@ def group_arguments(parser):
 
 def bmain(args):
     print("BayeScan handling complete!")
+
+def kmain(args):
+    # Split into sub-mode-specific functions
+    if args.kaspMode == "check":
+        print("## Check KASP marker placement and diagnosticity ##")
+        validate_k_check(args)
+        kasp_check(args)
+    elif args.kaspMode == "design":
+        print("## Design diagnostic KASP markers ##")
+        validate_k_design(args)
+        kasp_design(args)
+    elif args.kaspMode == "autodesign":
+        print("## Autodesign diagnostic KASP markers across chromosomes ##")
+        validate_k_autodesign(args)
+        kasp_autodesign(args)
+    
+    print("KASP analysis complete!")
 
 def mmain(args):
     # Split into sub-mode-specific functions

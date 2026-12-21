@@ -57,6 +57,8 @@ variantopia is written in Python and requires a modern version 3. It makes use o
 
 It also calls upon the external programs **tabix** and **bcftools** (https://www.htslib.org) for various operations involving VCF files.
 
+The `kasp` mode calls upon **minimap2** (https://github.com/lh3/minimap2), and `kasp design` / `kasp autodesign` with `--bam` call upon **samtools** (https://www.htslib.org).
+
 The `plink` and `vcf to plink` modes call upon **plink2** (https://www.cog-genomics.org/plink/2.0/).
 
 The `saige` mode calls upon **SAIGE** (https://saigegit.github.io/SAIGE-doc/), which comes embedded within this repository.
